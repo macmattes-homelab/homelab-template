@@ -1,0 +1,323 @@
+# Gitea Actions Workflow: DAG Creation & Upload
+#
+# Ersetzt den bisherigen Woodpecker dag-upload.yml Step.
+# Holt ALLE benötigten Credentials (HOMELAB_FRONTEND_URL, GITEA_USERNAME,
+# GITEA_TOKEN, …) aus Vault – die Vault-Zugangsdaten selbst liegen als
+# Gitea-Secrets vor:
+#   - VAULT_ENDPOINT
+#   - VAULT_SECRET_PATH
+#   - VAULT_TOKEN
+#
+# Zusätzlich benötigt Gitea Actions das automatisch bereitgestellte
+# GITEA_TOKEN für den Checkout (wird per env: an den git-clone-Schritt
+# übergeben).
+#
+# Trigger: push + manual (workflow_dispatch)
+
+name: "DAG Creation"
+
+"on":
+  - push
+  - workflow_dispatch
+
+# Nur ein DAG-Upload gleichzeitig: eigene Concurrency-Gruppe, damit parallele
+# dag-creation-Laeufe warten, ohne pipeline.yml-Laeufe zu blockieren.
+concurrency:
+  group: dag-creation
+  cancel-in-progress: false
+
+jobs:
+  dag-upload:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Vault-Secrets abrufen (reines stdlib, keine extra deps) ─
+      # Läuft direkt auf ubuntu-latest (Python3 + git sind vorhanden)
+      - name: Fetch secrets from Vault
+        env:
+          VAULT_ENDPOINT: ${{ secrets.VAULT_ENDPOINT }}
+          VAULT_SECRET_PATH: ${{ secrets.VAULT_SECRET_PATH }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, sys
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          endpoint = os.environ.get("VAULT_ENDPOINT", "")
+          secret_path = os.environ.get("VAULT_SECRET_PATH", "")
+          token = os.environ.get("VAULT_TOKEN", "")
+
+          if not endpoint or not secret_path or not token:
+              print("❌ Vault credentials not set (VAULT_ENDPOINT, VAULT_SECRET_PATH, VAULT_TOKEN)")
+              sys.exit(1)
+
+          url = f"{endpoint.rstrip('/')}/v1/{secret_path}"
+          req = Request(url, headers={"X-Vault-Token": token})
+
+          try:
+              with urlopen(req, timeout=15) as resp:
+                  raw = json.loads(resp.read().decode())
+                  data = raw.get("data", {}).get("data", {})
+                  if not data:
+                      print("⚠️  Vault response contained no secrets")
+                      sys.exit(1)
+
+                  # Feature-Refs schreiben in die Feature-DB (Main unberührt lassen).
+                  ref = os.environ.get("GITHUB_REF_NAME", "")
+                  feat_url = data.get("HOMELAB_FRONTEND_URL_FEATURE", "")
+                  if ref and ref != "main" and feat_url:
+                      data["HOMELAB_FRONTEND_URL"] = feat_url
+                      print(f"→ Feature-Frontend (DB): {feat_url}")
+                  
+                  # SSH-Keys und mehrzeilige Secrets müssen escaped werden
+                  with open("secrets.env", "w") as f:
+                      for k, v in data.items():
+                          # Mehrzeilige Werte (SSH keys) als einzelne Zeile mit $'...'
+                          if '\n' in v:
+                              # JSON-escaped newlines zu echten Newlines und dann als $'' schreiben
+                              escaped = v.replace('\\n', '\n')
+                              # Escape single quotes for bash $'...' quoting
+                              safe_value = escaped.replace("'", "'\\''")
+                              f.write(f"{k}=$'{safe_value}'\n")
+                          else:
+                              f.write(f'{k}={v}\n')
+                  print(f"✅ {len(data)} secrets loaded from Vault")
+          except HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ Vault HTTP {e.code}: {body}")
+              sys.exit(1)
+          except URLError as e:
+              print(f"❌ Vault connection error: {e.reason}")
+              sys.exit(1)
+          except Exception as e:
+              print(f"❌ Vault unexpected error: {e}")
+              sys.exit(1)
+          PYEOF
+
+      # ── 2. Docker-Registry-Login mit Vault-Credentials ────────────
+      - name: Docker login to private registry
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${REGISTRY_API_USER}" ] || [ -z "${REGISTRY_API_TOKEN}" ]; then
+            echo "❌ REGISTRY_API_USER or REGISTRY_API_TOKEN not set — check Vault secret"
+            exit 1
+          fi
+          echo "${REGISTRY_API_TOKEN}" | docker login github.com/macmattes-homelab \
+            --username "${REGISTRY_API_USER}" \
+            --password-stdin
+          echo "✅ Docker login successful"
+
+      # ── 3. Repository auschecken ──────────────────────────────────
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          server="${GITHUB_SERVER_URL%/}"
+          scheme="${server%%://*}"
+          repo_host="${server#*://}"
+          repo_path="${GITHUB_REPOSITORY}"
+          ref="${GITHUB_REF_NAME}"
+
+          # Remote-URL (mit Token falls vorhanden)
+          if [ -n "${TOKEN}" ]; then
+            remote_url="${scheme}://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="${server}/${repo_path}.git"
+          fi
+
+          if [ -d .git ]; then
+            echo "📦 Repository already initialized, updating remote …"
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            echo "📦 Initializing repository …"
+            git init
+            git remote add origin "${remote_url}"
+          fi
+
+          echo "📦 Fetching ${ref} …"
+          git fetch --depth 1 origin "${ref}"
+          git checkout --detach FETCH_HEAD
+          git log --oneline -1
+
+      # ── 4. DAG bauen & an Frontend-API senden ─────────────────────
+      # Läuft im homelab-base-image via docker
+      - name: Build and upload DAG
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          IMAGE="github.com/macmattes-homelab/homelab/homelab-base-image:latest"
+          echo "📦 Pulling ${IMAGE} …"
+          docker pull "${IMAGE}"
+
+          # Script in temporärer Datei erstellen
+          SCRIPT_FILE=$(mktemp)
+          cat > "${SCRIPT_FILE}" << 'PYEOF'
+          import json, os, sys
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          # ── Frontend-URL (muss aus Vault kommen) ──────────────────
+          frontend_url = (
+              os.environ.get("HOMELAB_FRONTEND_INTERNAL_URL")
+              or os.environ.get("HOMELAB_FRONTEND_URL", "")
+          )
+          if not frontend_url:
+              print("❌ HOMELAB_FRONTEND_URL not set — check Vault secret")
+              sys.exit(1)
+          print(f"Frontend URL: {frontend_url}")
+
+          # ── Step-Quellen stammen aus den Pipelines selbst: jede Pipeline
+          #    verlinkt ihre Step-Ordner über ``PATHS``. Der globale DAG ist
+          #    die Union dieser PATHS (Fallback: steps/, falls keine Pipeline
+          #    PATHS deklariert). ──
+          import glob
+          import importlib.util
+          steps_dir = "steps"
+          pipelines_dir = "pipelines"
+
+          pipeline_defs = []  # (name, [step-dirs])
+          for pf in sorted(glob.glob(os.path.join(pipelines_dir, "*.py"))):
+              name = os.path.splitext(os.path.basename(pf))[0]
+              if name.startswith("_") or name == "all":
+                  continue
+              try:
+                  spec = importlib.util.spec_from_file_location("hl_pipe_" + name, pf)
+                  mod = importlib.util.module_from_spec(spec)
+                  spec.loader.exec_module(mod)
+                  pipe_paths = [
+                      p for p in (getattr(mod, "PATHS", []) or []) if os.path.isdir(p)
+                  ]
+              except Exception as e:
+                  print(f"⚠️  Pipeline '{name}' nicht lesbar: {e}")
+                  continue
+              if pipe_paths:
+                  pipeline_defs.append((name, pipe_paths))
+
+          dirs = set()
+          for _pname, _ppaths in pipeline_defs:
+              dirs.update(_ppaths)
+          if not dirs and os.path.isdir(steps_dir):
+              dirs.add(steps_dir)
+          paths = sorted(dirs)
+          if not paths:
+              print("ℹ️  Keine Pipeline-PATHS/Step-Ordner — DAG-Upload übersprungen")
+              sys.exit(0)
+
+          # ── DAG bauen (global = alle Step-Quellen) ──────────────
+          try:
+              from homelab.pipelines.graph import build_dag
+              from homelab.pipelines.search import search_steps
+              steps = search_steps(paths)
+              dag = build_dag(steps)
+              step_names = [s.name for s in dag.step_list]
+          except Exception as e:
+              print(f"⚠️  DAG build failed: {e}")
+              print("   No valid steps found — skipping DAG upload")
+              sys.exit(0)
+
+          if not step_names:
+              print("ℹ️  No steps in DAG — skipping upload")
+              sys.exit(0)
+
+          # ── Benannte Pipelines (Step-Auswahlen) für den Viewer ──
+          pipelines_payload = []
+          for name, ppaths in pipeline_defs:
+              try:
+                  p_dag = build_dag(search_steps(ppaths))
+              except Exception as e:
+                  print(f"⚠️  Pipeline '{name}' DAG-Build fehlgeschlagen: {e}")
+                  continue
+              pipelines_payload.append({
+                  "name": name,
+                  "steps": [s.name for s in p_dag.step_list],
+                  "edges": [
+                      {"from": e.from_node, "to": e.to_node} for e in p_dag.edge_list
+                  ],
+              })
+          print(f"Pipelines: {', '.join(p['name'] for p in pipelines_payload) or '—'}")
+
+          # ── Metadaten (Gitea-Actions / Woodpecker-Fallback) ─────
+          org = (
+              os.environ.get("GITHUB_REPOSITORY_OWNER")
+              or os.environ.get("CI_REPO_OWNER", "")
+          )
+          repo = (
+              os.environ.get("GITHUB_REPOSITORY", "").split("/")[-1]
+              or os.environ.get("CI_REPO_NAME", "")
+          )
+          branch = (
+              os.environ.get("GITHUB_REF_NAME")
+              or os.environ.get("CI_COMMIT_BRANCH", "main")
+          )
+
+          if not org or not repo:
+              print(f"❌ Could not determine org/repo (org={org!r}, repo={repo!r})")
+              sys.exit(1)
+
+          # ── Payload bauen (DAG im Frontend-Format) ─────────────────
+          # homelab-frontend /api/dag transformiert dag.get
+          # automatisch zu VisualDAG mit Dataset-Nodes.
+          payload = {
+              "org": org,
+              "repo": repo,
+              "branch": branch,
+              "dag": dag.get,
+              "pipelines": pipelines_payload,
+          }
+
+          print(f"DAG: {len(step_names)} steps, {len(dag.edge_list)} edges")
+          print(f"  Org:    {org}")
+          print(f"  Repo:   {repo}")
+          print(f"  Branch: {branch}")
+          print(f"  Steps:  {', '.join(step_names)}")
+
+          # ── An Frontend senden ──────────────────────────────────
+          api_url = f"{frontend_url.rstrip('/')}/api/dag"
+          data = json.dumps(payload).encode("utf-8")
+          req = Request(api_url, data=data, method="POST",
+                        headers={"Content-Type": "application/json"})
+
+          try:
+              with urlopen(req, timeout=30) as resp:
+                  result = json.loads(resp.read().decode())
+                  print(f"✅ DAG uploaded successfully: {result}")
+          except HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ HTTP {e.code} from frontend: {body}")
+              sys.exit(1)
+          except URLError as e:
+              print(f"❌ Connection error to frontend: {e.reason}")
+              sys.exit(1)
+          PYEOF
+
+          # Container erstellen und starten. Deterministischer Name + trap:
+          # Cleanup auch bei Fehlschlag (set -e bricht sonst vor dem rm ab).
+          CID_NAME="homelab-dag-$(echo "${GITHUB_REPOSITORY}" | tr '/' '-')-${GITHUB_RUN_ID:-$$}"
+          docker rm -f "${CID_NAME}" >/dev/null 2>&1 || true
+          cleanup() { docker rm -f "${CID_NAME}" >/dev/null 2>&1 || true; rm -f "${SCRIPT_FILE}"; }
+          trap cleanup EXIT
+          CID=$(docker create --network "${HOMELAB_CI_NETWORK:-bridge}" --name "${CID_NAME}" -w /workspace \
+            -e HOMELAB_FRONTEND_URL \
+            -e HOMELAB_FRONTEND_INTERNAL_URL \
+            -e GITHUB_REPOSITORY_OWNER \
+            -e GITHUB_REPOSITORY \
+            -e GITHUB_REF_NAME \
+            -e CI_REPO_OWNER \
+            -e CI_REPO_NAME \
+            -e CI_COMMIT_BRANCH \
+            "${IMAGE}" tail -f /dev/null)
+          docker cp . "${CID}:/workspace/"
+          docker cp "${SCRIPT_FILE}" "${CID}:/tmp/build_dag.py"
+          docker start "${CID}"
+          docker exec "${CID}" python3 /tmp/build_dag.py
+          RC=$?
+          exit $RC

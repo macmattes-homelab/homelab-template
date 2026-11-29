@@ -1,0 +1,7 @@
+# CODEOWNERS: Nur CTO/Core-Engineers (HomeLab/homelab-group) dürfen Merges genehmigen.
+# Siehe https://docs.gitea.com/next/usage/codeowners
+
+* @HomeLab/homelab-group
+
+# CI/CD-Pipeline-Config nur mit CTO-Review änderbar
+.woodpecker/* @HomeLab/homelab-group

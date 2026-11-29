@@ -1,0 +1,61 @@
+# ─── Paperclip workspace artifacts ────────────────────────────────────────────
+.paperclip/
+
+# ─── Secrets & Umgebung ───────────────────────────────────────────────────────
+.env
+
+# ─── Python ───────────────────────────────────────────────────────────────────
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+*.egg
+
+# ─── Poetry ───────────────────────────────────────────────────────────────────
+# poetry.lock committen (reproduzierbare Builds), außer bei Libraries
+# poetry.lock
+
+# ─── Tests & Coverage ─────────────────────────────────────────────────────────
+.pytest_cache/
+.cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# ─── Tooling ──────────────────────────────────────────────────────────────────
+.ruff_cache/
+.mypy_cache/
+
+# ─── Notebooks ────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ─── OS ───────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ─── DevContainer ─────────────────────────────────────────────────────────────
+.devcontainer-setup-done
+.devcontainer/Dockerfile.codium-temp
+
+# ─── IDE ──────────────────────────────────────────────────────────────────────
+.idea/
+*.iml
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# ─── Windows ──────────────────────────────────────────────────────────────────
+$RECYCLE.BIN/
+*.lnk
+
+# ─── Daten / Ausgaben ─────────────────────────────────────────────────────────
+data/
+output/
+*.parquet
+*.csv

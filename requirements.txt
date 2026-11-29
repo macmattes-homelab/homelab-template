@@ -1,0 +1,8 @@
+# Analyse-spezifische Zusatzabhängigkeiten
+# Wird vor jedem Pipeline-Run on top des homelab-base-image installiert.
+# Leer lassen wenn keine extra Pakete benötigt werden.
+#
+# Beispiele:
+# scikit-learn>=1.4
+# matplotlib>=3.8
+# requests>=2.32

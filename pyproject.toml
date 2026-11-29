@@ -1,0 +1,20 @@
+[tool.poetry]
+package-mode = true
+name = "homelab-template"
+version = "0.2.0"
+license = "BSD-3-Clause"
+description = "Template für neue Homelab-Analyse-Projekte"
+authors = ["HomeLab"]
+packages = [{ include = "homelab_template", from = "src" }]
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["tests/steps", "tests/pipelines"]
+markers = ["integration: marks tests as integration tests"]
+
+[tool.ruff]
+target-version = "py311"

@@ -1,0 +1,288 @@
+# Gitea Actions Workflow: Pipeline (Main Branch)
+#
+# Ersetzt den bisherigen Woodpecker pipeline.yml Step.
+# Läuft bei Push auf main und manuell (workflow_dispatch).
+#
+# Schritte:
+#   1. Vault-Secrets abrufen (REGISTRY_API_USER, REGISTRY_API_TOKEN, MATRIX_*, …)
+#   2. Docker-Login an privater Registry (mit Vault-Credentials)
+#   3. Repository auschecken
+#   4. Pipeline ausführen (homelab-base-image, python run_pipelines.py)
+#   5. Matrix-Notification (success/failure)
+#
+# Gitea-Secrets:
+#   - VAULT_ENDPOINT
+#   - VAULT_SECRET_PATH
+#   - VAULT_TOKEN
+#   - GITEA_TOKEN (automatisch)
+
+name: "Pipeline"
+
+"on":
+  workflow_dispatch:
+    inputs:
+      branch:
+        type: string
+        default: main
+      pipeline:
+        type: string
+        default: ""
+        description: "Name der Pipeline aus pipelines/ (leer = alle Steps)"
+      steps:
+        type: string
+        default: ""
+        description: "Komma-separierte Step-Namen (leer = alle Steps)"
+      deps:
+        type: choice
+        default: exact
+        options:
+          - exact
+          - upstream
+          - downstream
+          - both
+        description: "Abhängigkeiten der Steps mit ausführen: upstream (Vorgänger), downstream (Nachfolger), both, exact (nur Auswahl)"
+
+# Keine Concurrency-Begrenzung: Analyse-Pipelines dürfen parallel laufen.
+# Reicht die Runner-Kapazität nicht, warten weitere Läufe auf einen freien
+# Runner-Slot, statt den bereits laufenden Job abzubrechen.
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Vault-Secrets abrufen (reines stdlib, keine extra deps) ─
+      - name: Fetch secrets from Vault
+        env:
+          VAULT_ENDPOINT: ${{ secrets.VAULT_ENDPOINT }}
+          VAULT_SECRET_PATH: ${{ secrets.VAULT_SECRET_PATH }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, sys
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          endpoint = os.environ.get("VAULT_ENDPOINT", "")
+          secret_path = os.environ.get("VAULT_SECRET_PATH", "")
+          token = os.environ.get("VAULT_TOKEN", "")
+
+          if not endpoint or not secret_path or not token:
+              print("❌ Vault credentials not set (VAULT_ENDPOINT, VAULT_SECRET_PATH, VAULT_TOKEN)")
+              sys.exit(1)
+
+          url = f"{endpoint.rstrip('/')}/v1/{secret_path}"
+          req = Request(url, headers={"X-Vault-Token": token})
+
+          try:
+              with urlopen(req, timeout=15) as resp:
+                  raw = json.loads(resp.read().decode())
+                  data = raw.get("data", {}).get("data", {})
+                  if not data:
+                      print("⚠️  Vault response contained no secrets")
+                      sys.exit(1)
+
+                  # Feature-Refs schreiben in die Feature-DB (Main unberührt lassen).
+                  ref = os.environ.get("GITHUB_REF_NAME", "")
+                  feat_url = data.get("HOMELAB_FRONTEND_URL_FEATURE", "")
+                  if ref and ref != "main" and feat_url:
+                      data["HOMELAB_FRONTEND_URL"] = feat_url
+                      print(f"→ Feature-Frontend (DB): {feat_url}")
+                  
+                  # SSH-Keys und mehrzeilige Secrets müssen escaped werden
+                  with open("secrets.env", "w") as f:
+                      for k, v in data.items():
+                          # Mehrzeilige Werte (SSH keys) als einzelne Zeile mit $'...'
+                          if '\n' in v:
+                              # JSON-escaped newlines zu echten Newlines und dann als $'' schreiben
+                              escaped = v.replace('\\n', '\n')
+                              # Escape single quotes for bash $'...' quoting
+                              safe_value = escaped.replace("'", "'\\''")
+                              f.write(f"{k}=$'{safe_value}'\n")
+                          else:
+                              f.write(f'{k}={v}\n')
+                  print(f"✅ {len(data)} secrets loaded from Vault")
+          except HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ Vault HTTP {e.code}: {body}")
+              sys.exit(1)
+          except URLError as e:
+              print(f"❌ Vault connection error: {e.reason}")
+              sys.exit(1)
+          except Exception as e:
+              print(f"❌ Vault unexpected error: {e}")
+              sys.exit(1)
+          PYEOF
+
+      # ── 2. Docker-Registry-Login mit Vault-Credentials ────────────
+      - name: Docker login to private registry
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${REGISTRY_API_USER}" ] || [ -z "${REGISTRY_API_TOKEN}" ]; then
+            echo "❌ REGISTRY_API_USER or REGISTRY_API_TOKEN not set — check Vault secret"
+            exit 1
+          fi
+          echo "${REGISTRY_API_TOKEN}" | docker login github.com/macmattes-homelab \
+            --username "${REGISTRY_API_USER}" \
+            --password-stdin
+          echo "✅ Docker login successful"
+
+      # ── 3. Repository auschecken ──────────────────────────────────
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          server="${GITHUB_SERVER_URL%/}"
+          scheme="${server%%://*}"
+          repo_host="${server#*://}"
+          repo_path="${GITHUB_REPOSITORY}"
+          ref="${GITHUB_REF_NAME}"
+
+          # Remote-URL (mit Token falls vorhanden)
+          if [ -n "${TOKEN}" ]; then
+            remote_url="${scheme}://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="${server}/${repo_path}.git"
+          fi
+
+          if [ -d .git ]; then
+            echo "📦 Repository already initialized, updating remote …"
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            echo "📦 Initializing repository …"
+            git init
+            git remote add origin "${remote_url}"
+          fi
+
+          echo "📦 Fetching ${ref} …"
+          git fetch --depth 1 origin "${ref}"
+          git checkout --detach FETCH_HEAD
+          git log --oneline -1
+
+      # ── 4. Pipeline im homelab-base-image ausführen ───────────────
+      - name: Run pipeline
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          IMAGE="github.com/macmattes-homelab/homelab/homelab-base-image:latest"
+          echo "📦 Pulling ${IMAGE} …"
+          docker pull "${IMAGE}"
+
+          # Script in temporärer Datei erstellen
+          SCRIPT_FILE=$(mktemp)
+          cat > "${SCRIPT_FILE}" << 'PYEOF'
+          import subprocess, sys
+
+          # requirements.txt installieren falls vorhanden
+          if __import__("os").path.isfile("requirements.txt"):
+              print("📦 Installing requirements …")
+              subprocess.run(["pip", "install", "-r", "requirements.txt", "--quiet"], check=False)
+
+          # Vault-Credentials laden (load_env holt MinIO-Credentials aus Vault)
+          print("🔐 Loading environment from Vault …")
+          try:
+              from homelab.connect.config.manager import load_env
+              load_env()
+              print("✅ Vault environment loaded")
+          except Exception as e:
+              print(f"⚠️  Could not load Vault env: {e}")
+
+          print("🚀 Running pipeline …")
+          result = subprocess.run(["python", "run_pipelines.py"], capture_output=True, text=True)
+          if result.stdout:
+              print(result.stdout, end="")
+          if result.stderr:
+              print(result.stderr, end="", file=sys.stderr)
+          if result.returncode != 0:
+              print(f"❌ Pipeline failed with exit code {result.returncode}")
+          sys.exit(result.returncode)
+          PYEOF
+
+          # Container erstellen und starten
+          # WICHTIG: Gitea Secrets VAULT_ENDPOINT etc. werden zu HOMELAB_VAULT_* in der Shell
+          # Container ist ephemer: Daten müssen in den Object Storage (sonst bleiben sie im lokalen Cache).
+          # Deterministischer Name + trap: Cleanup auch bei fehlschlagendem Lauf
+          # (set -e bricht sonst vor dem rm ab -> verwaister Container).
+          CID_NAME="homelab-pipeline-$(echo "${GITHUB_REPOSITORY}" | tr '/' '-')-${GITHUB_RUN_ID:-$$}"
+          docker rm -f "${CID_NAME}" >/dev/null 2>&1 || true
+          cleanup() { docker rm -f "${CID_NAME}" >/dev/null 2>&1 || true; rm -f "${SCRIPT_FILE}"; }
+          trap cleanup EXIT
+          CID=$(docker create --network "${HOMELAB_CI_NETWORK:-bridge}" --name "${CID_NAME}" -w /workspace \
+            -e HOMELAB_GIT_BRANCH="${GITHUB_REF_NAME}" \
+            -e GITHUB_REPOSITORY \
+            -e HOMELAB_STORAGE_MODE="external-only" \
+            -e HOMELAB_RUN_PIPELINE="${{ inputs.pipeline }}" \
+            -e HOMELAB_RUN_STEPS="${{ inputs.steps }}" \
+            -e HOMELAB_RUN_DEPS="${{ inputs.deps }}" \
+            -e HOMELAB_FRONTEND_URL="${HOMELAB_FRONTEND_INTERNAL_URL:-$HOMELAB_FRONTEND_URL}" \
+            -e HOMELAB_VAULT_ENDPOINT="${VAULT_ENDPOINT}" \
+            -e HOMELAB_VAULT_TOKEN="${VAULT_TOKEN}" \
+            -e HOMELAB_VAULT_SECRET_PATH="${VAULT_SECRET_PATH}" \
+            "${IMAGE}" tail -f /dev/null)
+          docker cp . "${CID}:/workspace/"
+          docker cp "${SCRIPT_FILE}" "${CID}:/tmp/run_pipeline.sh"
+          docker start "${CID}"
+          docker exec "${CID}" python3 /tmp/run_pipeline.sh
+          RC=$?
+          exit $RC
+
+      # ── 5. Matrix-Notification (success/failure) ──────────────────
+      - name: Matrix notification
+        if: success() || failure()
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          # Prüfen ob Matrix-Credentials aus Vault geladen wurden
+          if [ -z "${MATRIX_HOMESERVER}" ] || [ -z "${MATRIX_ROOMID}" ] || [ -z "${MATRIX_USERID}" ] || [ -z "${MATRIX_PASSWORD}" ]; then
+            echo "❌ Matrix credentials not set (MATRIX_HOMESERVER, MATRIX_ROOMID, MATRIX_USERID, MATRIX_PASSWORD) — check Vault secret"
+            echo "ℹ️ Matrix credentials not set — skipping notification"
+            exit 0
+          fi
+
+          # Status-Icon
+          if [ "${{ job.status }}" = "success" ]; then
+            ICON="✅"
+          else
+            ICON="❌"
+          fi
+
+          REPO="${{ github.repository }}"
+          BRANCH="${{ github.ref_name }}"
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:7}"
+          EVENT="${{ github.event_name }}"
+
+          # Commit-Titel ermitteln
+          COMMIT_TITLE="$(git log -1 --pretty=format:%s 2>/dev/null || echo '<kein Committitel>')"
+          COMMIT_TITLE="${COMMIT_TITLE:0:80}"
+
+          TEMPLATE="${ICON} ${REPO}/${BRANCH} (${SHORT_SHA}) ${EVENT^^} – ${COMMIT_TITLE}"
+          echo "Notification: ${TEMPLATE}"
+
+          # Matrix-Notify via Docker
+          # Das Image hat ENTRYPOINT ["matrixchat-notify"], daher --entrypoint python3
+          MATRIX_IMAGE="spotlightkid/drone-matrixchat-notify:latest"
+          echo "📦 Pulling ${MATRIX_IMAGE} …"
+          docker pull "${MATRIX_IMAGE}"
+
+          timeout 180 docker run --rm \
+            --entrypoint python3 \
+            -e PLUGIN_HOMESERVER="${MATRIX_HOMESERVER}" \
+            -e PLUGIN_ROOMID="${MATRIX_ROOMID}" \
+            -e PLUGIN_USERID="${MATRIX_USERID}" \
+            -e PLUGIN_PASSWORD="${MATRIX_PASSWORD}" \
+            -e PLUGIN_TEMPLATE="${TEMPLATE}" \
+            "${MATRIX_IMAGE}" \
+            /bin/matrixchat-notify.py
+          echo "✅ Matrix notification sent"
